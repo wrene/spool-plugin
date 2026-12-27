@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""Event-driven CUPS + SNMP status emitter for the wrene.spool Omarchy bar widget.
+
+Emits one bounded JSON line on startup and again whenever CUPS emits a D-Bus
+signal on org.cups.cupsd.Notifier (zero polling while idle).
+"""
+
+import base64
+import fcntl
+import glob
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import urllib.parse
+
+MAX_STR = 80
+ENV = {**os.environ, "LC_ALL": "C", "LANG": "C"}
+CONFIG_PATH = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "spool",
+    "printers.json",
+)
+
+
+def clamp_str(value: str, limit: int = MAX_STR) -> str:
+    return re.sub(r"[\x00-\x1f<>]", "", (value or "").strip())[:limit]
+
+
+def friendly_name(queue_name: str, printer_info: str = "") -> str:
+    raw = (printer_info or "").strip() or (queue_name or "").strip()
+    clean = re.sub(r"\s+", " ", raw.replace("_", " ")).strip()
+    return clamp_str(clean)
+
+
+def run_cmd(args, timeout=4):
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=ENV)
+        return res.returncode, res.stdout
+    except Exception:
+        return 1, ""
+
+
+def load_snmp_hosts():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return {k: str(v.get("snmpHost", "")).strip() for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def connected_usb_serials():
+    serials = set()
+    root = "/sys/bus/usb/devices"
+    if not os.path.isdir(root):
+        return serials
+    for entry in os.listdir(root):
+        if ":" in entry:
+            continue
+        dev = os.path.join(root, entry)
+        if not os.path.exists(os.path.join(dev, "idVendor")):
+            continue
+        is_printer = False
+        try:
+            for sub in os.listdir(dev):
+                if sub.startswith(entry + ":"):
+                    cls_path = os.path.join(dev, sub, "bInterfaceClass")
+                    if os.path.exists(cls_path) and open(cls_path).read().strip() == "07":
+                        is_printer = True
+                        break
+        except OSError:
+            continue
+        if is_printer:
+            ser_path = os.path.join(dev, "serial")
+            if os.path.exists(ser_path):
+                try:
+                    serials.add(open(ser_path).read().strip().lower())
+                except OSError:
+                    pass
+    return serials
+
+
+def friendly_media(raw: str) -> str:
+    m = raw.lower()
+    if "iso_a4" in m:
+        return "A4"
+    if "na_letter" in m:
+        return "Letter"
+    if "na_legal" in m:
+        return "Legal"
+    if "iso_a3" in m:
+        return "A3"
+    if "iso_a5" in m:
+        return "A5"
+    return ""
+
+
+def infer_color(name: str) -> str:
+    low = name.lower()
+    if "cyan" in low:
+        return "#00BCD4"
+    if "magenta" in low:
+        return "#E91E63"
+    if "yellow" in low:
+        return "#FFD600"
+    if "black" in low or "schwarz" in low:
+        return "#D4D4D8"
+    return "#9CA3AF"
+
+
+# Minimal pure-stdlib SNMP v1 GET-NEXT walk for Printer-MIB supplies (1.3.6.1.2.1.43.11.1.1)
+def _ber_len(n: int) -> bytes:
+    if n < 0x80:
+        return bytes([n])
+    if n < 0x100:
+        return bytes([0x81, n])
+    return bytes([0x82, (n >> 8) & 0xFF, n & 0xFF])
+
+
+def _ber_tlv(tag: int, payload: bytes) -> bytes:
+    return bytes([tag]) + _ber_len(len(payload)) + payload
+
+
+def _ber_int(v: int) -> bytes:
+    if v == 0:
+        return _ber_tlv(0x02, b"\x00")
+    out = bytearray()
+    n = v
+    while n > 0:
+        out.insert(0, n & 0xFF)
+        n >>= 8
+    if out[0] & 0x80:
+        out.insert(0, 0)
+    return _ber_tlv(0x02, bytes(out))
+
+
+def _ber_oid(oid: str) -> bytes:
+    parts = [int(p) for p in oid.split(".")]
+    body = bytearray([parts[0] * 40 + parts[1]])
+    for arc in parts[2:]:
+        enc = bytearray([arc & 0x7F])
+        arc >>= 7
+        while arc:
+            enc.insert(0, (arc & 0x7F) | 0x80)
+            arc >>= 7
+        body.extend(enc)
+    return _ber_tlv(0x06, bytes(body))
+
+
+def _read_tlv(buf: bytes, pos: int):
+    tag = buf[pos]
+    pos += 1
+    first = buf[pos]
+    pos += 1
+    if (first & 0x80) == 0:
+        ln = first
+    else:
+        cnt = first & 0x7F
+        ln = int.from_bytes(buf[pos:pos + cnt], "big")
+        pos += cnt
+    return tag, buf[pos:pos + ln], pos + ln
+
+
+def _decode_oid(raw: bytes) -> str:
+    parts = [raw[0] // 40, raw[0] % 40]
+    i = 1
+    while i < len(raw):
+        arc = 0
+        while i < len(raw):
+            b = raw[i]
+            i += 1
+            arc = (arc << 7) | (b & 0x7F)
+            if not (b & 0x80):
+                break
+        parts.append(arc)
+    return ".".join(str(p) for p in parts)
+
+
+def query_snmp_supplies(host: str):
+    if not host:
+        return []
+    prefixes = [
+        "1.3.6.1.2.1.43.11.1.1.6",  # description
+        "1.3.6.1.2.1.43.11.1.1.8",  # max capacity
+        "1.3.6.1.2.1.43.11.1.1.9",  # current level
+    ]
+    rows = {}
+    order = []
+    req_id = random.randint(1000, 999999)
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(1.2)
+    except OSError:
+        return []
+    try:
+        for p_idx, prefix in enumerate(prefixes):
+            cur = prefix
+            for _ in range(12):
+                req_id += 1
+                vb = _ber_tlv(0x30, _ber_oid(cur) + _ber_tlv(0x05, b""))
+                pdu = _ber_tlv(0xA1, _ber_int(req_id) + _ber_int(0) + _ber_int(0) + _ber_tlv(0x30, vb))
+                pkt = _ber_tlv(0x30, _ber_int(0) + _ber_tlv(0x04, b"public") + pdu)
+                sock.sendto(pkt, (host, 161))
+                data, _ = sock.recvfrom(2048)
+                _, msg, _ = _read_tlv(data, 0)
+                _, _, p = _read_tlv(msg, 0)
+                _, _, p = _read_tlv(msg, p)
+                _, rpdu, _ = _read_tlv(msg, p)
+                _, _, p = _read_tlv(rpdu, 0)
+                _, err_s, p = _read_tlv(rpdu, p)
+                if int.from_bytes(err_s, "big", signed=True) != 0:
+                    break
+                _, _, p = _read_tlv(rpdu, p)
+                _, vbl, _ = _read_tlv(rpdu, p)
+                _, vb_out, _ = _read_tlv(vbl, 0)
+                _, oid_b, vp = _read_tlv(vb_out, 0)
+                vtag, val_b, _ = _read_tlv(vb_out, vp)
+                oid = _decode_oid(oid_b)
+                if not oid.startswith(prefix + ".") or oid == cur:
+                    break
+                key = oid[len(prefix) + 1:]
+                if key not in rows:
+                    order.append(key)
+                    rows[key] = {"desc": "", "max": 100, "lvl": -1}
+                if p_idx == 0 and vtag == 0x04:
+                    rows[key]["desc"] = clamp_str(val_b.rstrip(b"\x00").decode("utf-8", errors="replace"), 32)
+                elif p_idx == 1 and vtag in (0x02, 0x41, 0x42):
+                    rows[key]["max"] = int.from_bytes(val_b, "big", signed=True)
+                elif p_idx == 2 and vtag in (0x02, 0x41, 0x42):
+                    rows[key]["lvl"] = int.from_bytes(val_b, "big", signed=True)
+                cur = oid
+    except Exception:
+        pass
+    finally:
+        sock.close()
+
+    supplies = []
+    for k in order[:6]:
+        r = rows[k]
+        if not r["desc"] or r["lvl"] < 0:
+            continue
+        low_desc = r["desc"].lower()
+        if any(skip in low_desc for skip in ("drum", "fuser", "waste", "belt", "transfer")):
+            continue
+        pct = max(0, min(100, int((r["lvl"] * 100) / r["max"]) if r["max"] > 0 else r["lvl"]))
+        supplies.append({
+            "name": r["desc"],
+            "level": pct,
+            "color": infer_color(r["desc"]),
+            "isLow": pct <= 15,
+        })
+    return supplies
+
+
+def parse_dell_usb_sts(device_id: str):
+    m = re.search(r"(?:^|;)STS:([^;]+)", device_id)
+    if not m:
+        return []
+    low_id = device_id.lower()
+    if not any(k in low_id for k in ("hbpl", "dell", "xerox")):
+        return []
+    try:
+        raw = base64.b64decode(m.group(1).strip())
+    except Exception:
+        return []
+    if len(raw) < 24:
+        return []
+    # Engine slot order: Yellow (0x10), Magenta (0x12), Cyan (0x14), Black (0x16).
+    # Display in standard CMYK order: Black, Cyan, Magenta, Yellow.
+    slots = [
+        (0x16, "Black", "#D4D4D8"),
+        (0x14, "Cyan", "#00BCD4"),
+        (0x12, "Magenta", "#E91E63"),
+        (0x10, "Yellow", "#FFD600"),
+    ]
+    out = []
+    for off, name, color in slots:
+        lvl = raw[off]
+        flag = raw[off + 1]
+        if lvl > 100:
+            continue
+        out.append({
+            "name": name,
+            "level": lvl,
+            "color": color,
+            "isLow": (lvl <= 20) or ((flag & 0x0F) >= 0x06),
+        })
+    return out
+
+
+def query_usb_supplies(uri: str):
+    if not uri.lower().startswith("usb://"):
+        return []
+    buf_len = 1024
+    lpioc_get_device_id = (2 << 30) | (buf_len << 16) | (ord("P") << 8) | 1
+    parsed = urllib.parse.urlparse(uri)
+    host_hint = urllib.parse.unquote(parsed.hostname or "").lower()
+    model_hint = urllib.parse.unquote(parsed.path.lstrip("/")).lower()
+    for dev_path in sorted(glob.glob("/dev/usb/lp*")):
+        try:
+            fd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(buf_len)
+            fcntl.ioctl(fd, lpioc_get_device_id, buf)
+            length = (buf[0] << 8) | buf[1]
+            if length <= 2:
+                continue
+            dev_id = bytes(buf[2:min(length, buf_len)]).decode("latin-1", errors="replace")
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        low_id = dev_id.lower()
+        if (host_hint and host_hint not in low_id) and (model_hint and model_hint not in low_id):
+            continue
+        supplies = parse_dell_usb_sts(dev_id)
+        if supplies:
+            return supplies
+    return []
+
+
+def query_ipp_extras(printer_name: str):
+    ipptool = shutil.which("ipptool")
+    attr_test = "/usr/share/cups/ipptool/get-printer-attributes.test"
+    if not ipptool or not os.path.exists(attr_test):
+        return "", "", True, []
+    uri = f"ipp://localhost/printers/{urllib.parse.quote(printer_name)}"
+    code, out = run_cmd([ipptool, "-tv", uri, attr_test], timeout=4)
+    if code != 0:
+        return "", "", True, []
+
+    attrs = {}
+    for line in out.splitlines():
+        m = re.match(r"^\s*([a-z0-9-]+)\s+\([^)]+\)\s*=\s*(.*)$", line)
+        if m:
+            attrs[m.group(1)] = m.group(2).strip()
+
+    info = attrs.get("printer-info", "")
+    paper = friendly_media(attrs.get("media-default", ""))
+    supports_color = attrs.get("color-supported", "true").lower() == "true"
+    names = [x.strip() for x in attrs.get("marker-names", "").split(",") if x.strip()]
+    levels = [x.strip() for x in attrs.get("marker-levels", "").split(",") if x.strip()]
+    colors = [x.strip() for x in attrs.get("marker-colors", "").split(",") if x.strip()]
+
+    supplies = []
+    for i in range(min(len(names), len(levels), 6)):
+        try:
+            lvl = max(0, min(100, int(levels[i])))
+        except ValueError:
+            continue
+        col = colors[i] if i < len(colors) else infer_color(names[i])
+        if not re.match(r"^#[0-9A-Fa-f]{6}$", col):
+            col = infer_color(names[i])
+        if col.upper() == "#000000":
+            col = "#D4D4D8"
+        supplies.append({
+            "name": clamp_str(names[i], 32),
+            "level": lvl,
+            "color": col.upper(),
+            "isLow": lvl <= 15,
+        })
+    return info, paper, supports_color, supplies
+
+
+def read_snapshot():
+    lpstat = shutil.which("lpstat")
+    if not lpstat:
+        return {"printerName": "", "printerState": "offline", "jobCount": 0, "paper": "", "alert": "", "transport": "usb", "supplies": []}
+
+    code, out = run_cmd([lpstat, "-p", "-d", "-v"])
+    if code != 0 and not out.strip():
+        return {"printerName": "", "printerState": "offline", "jobCount": 0, "paper": "", "alert": "", "transport": "usb", "supplies": []}
+
+    printers = {}
+    order = []
+    default_name = ""
+    current = ""
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if raw_line.startswith(("\t", "        ")) and current in printers:
+            printers[current]["msg"] = (printers[current]["msg"] + " " + line).strip()
+            continue
+        current = ""
+        if m := re.match(r"^printer\s+(\S+)\s+is idle\.", line):
+            name = m.group(1)
+            printers.setdefault(name, {"state": "ready", "uri": "", "msg": ""})["state"] = "ready"
+            if name not in order:
+                order.append(name)
+            current = name
+        elif m := re.match(r"^printer\s+(\S+)\s+now printing\b", line):
+            name = m.group(1)
+            printers.setdefault(name, {"state": "printing", "uri": "", "msg": ""})["state"] = "printing"
+            if name not in order:
+                order.append(name)
+            current = name
+        elif m := re.match(r"^printer\s+(\S+)\s+disabled since\b", line):
+            name = m.group(1)
+            printers.setdefault(name, {"state": "paused", "uri": "", "msg": ""})["state"] = "paused"
+            if name not in order:
+                order.append(name)
+            current = name
+        elif m := re.match(r"^system default destination:\s+(\S+)", line):
+            default_name = m.group(1)
+        elif m := re.match(r"^device for\s+([^:]+):\s+(.+)$", line):
+            name = m.group(1).strip()
+            printers.setdefault(name, {"state": "ready", "uri": "", "msg": ""})["uri"] = m.group(2).strip()
+            if name not in order:
+                order.append(name)
+
+    if not order:
+        return {"printerName": "", "printerState": "none", "jobCount": 0, "paper": "", "alert": "", "transport": "usb", "supplies": []}
+
+    chosen = default_name if default_name in printers else order[0]
+    info = printers[chosen]
+    state = info["state"]
+    alert = ""
+    is_usb = info["uri"].lower().startswith("usb://")
+
+    if is_usb:
+        serials = connected_usb_serials()
+        m_ser = re.search(r"serial=([^&]+)", info["uri"], re.IGNORECASE)
+        if not serials or (m_ser and urllib.parse.unquote(m_ser.group(1)).lower() not in serials):
+            state = "offline"
+            alert = "Unplugged or turned off"
+
+    if not alert and any(k in info["msg"].lower() for k in ("jam", "empty", "out of paper", "cover", "open")):
+        state = "error"
+        alert = clamp_str(info["msg"])
+
+    _, jobs_out = run_cmd([lpstat, "-W", "not-completed", "-o"])
+    job_count = sum(1 for ln in jobs_out.splitlines() if ln.strip().startswith(chosen + "-"))
+
+    printer_info, paper, supports_color, supplies = query_ipp_extras(chosen)
+    if not supplies and is_usb and state != "offline":
+        supplies = query_usb_supplies(info["uri"])
+    if not supplies:
+        snmp_hosts = load_snmp_hosts()
+        target_host = snmp_hosts.get(chosen, "")
+        if not target_host and not is_usb:
+            parsed = urllib.parse.urlparse(info["uri"])
+            if parsed.hostname and parsed.hostname not in ("localhost", "127.0.0.1"):
+                target_host = parsed.hostname
+        if target_host:
+            supplies = query_snmp_supplies(target_host)
+
+    if any(s["isLow"] for s in supplies) and state == "ready":
+        state = "alert"
+
+    return {
+        "printerName": friendly_name(chosen, printer_info),
+        "printerState": state,
+        "jobCount": min(job_count, 999),
+        "paper": clamp_str(paper, 16),
+        "alert": clamp_str(alert),
+        "transport": "usb" if is_usb else "network",
+        "supportsColor": supports_color,
+        "supplies": supplies,
+    }
+
+
+def emit():
+    print(json.dumps(read_snapshot()), flush=True)
+
+
+def main():
+    emit()
+    if "--once" in sys.argv:
+        return
+    dbus_monitor = shutil.which("dbus-monitor")
+    if not dbus_monitor:
+        return
+    proc = subprocess.Popen(
+        [dbus_monitor, "--system", "type='signal',interface='org.cups.cupsd.Notifier'"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=ENV,
+    )
+    try:
+        for line in proc.stdout:
+            if "interface=org.cups.cupsd.Notifier" in line:
+                emit()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        proc.terminate()
+
+
+if __name__ == "__main__":
+    main()

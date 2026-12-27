@@ -1,0 +1,18 @@
+{
+  "title": "Drucker",
+  "tooltip.empty": "Keine Drucker eingerichtet",
+  "state.ready": "Bereit",
+  "state.printing": "Druckt",
+  "state.paused": "Pausiert",
+  "state.offline": "Offline",
+  "state.error": "Hinweis erforderlich",
+  "state.lowToner": "Toner niedrig",
+  "state.none": "Keine Drucker",
+  "toner.usbHint": "Tonerstände sind über USB nicht verfügbar. WLAN-IP in Spool für Live-SNMP-Werte eintragen.",
+  "toner.none": "Tonerstände werden vom Drucker nicht gemeldet.",
+  "jobs": {
+    "one": "%1 aktiver Druckauftrag",
+    "other": "%1 aktive Druckaufträge"
+  },
+  "openSpool": "Spool öffnen"
+}

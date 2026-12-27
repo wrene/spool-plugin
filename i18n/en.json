@@ -1,0 +1,18 @@
+{
+  "title": "Printers",
+  "tooltip.empty": "No printers configured",
+  "state.ready": "Ready",
+  "state.printing": "Printing",
+  "state.paused": "Paused",
+  "state.offline": "Offline",
+  "state.error": "Attention required",
+  "state.lowToner": "Toner low",
+  "state.none": "No printers",
+  "toner.usbHint": "Toner levels unavailable over USB. Set the printer's Wi-Fi IP in Spool for live SNMP levels.",
+  "toner.none": "Toner levels not reported by printer.",
+  "jobs": {
+    "one": "%1 active print job",
+    "other": "%1 active print jobs"
+  },
+  "openSpool": "Open Spool"
+}

@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "wrene.spool",
+  "name": "Spool Printer",
+  "version": "1.0.0",
+  "author": "wrene",
+  "description": "Printer status, toner levels, and quick Spool launcher in the Omarchy bar",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Spool Printer",
+    "description": "Printer status, toner levels, and quick Spool launcher",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
